@@ -1,0 +1,595 @@
+name: Build PonWrt Firmware
+
+# ============================================================================
+# PonWrt 独立构建仓库工作流（不 Fork pbs05/ponwrt）
+# ----------------------------------------------------------------------------
+# - 本仓库只保存 configs/*.config；源码每次运行时从上游浅克隆
+# - 一个配置文件 = 一个编译矩阵条目；新增 configs/<设备名>.config 即可并行编译多台设备
+# - 机型、软件包全部写在 configs/*.config 里，随 git 提交留痕
+# - 工作流步骤参考 release-s.yml：8G swap、packages feed 锁定、apt 依赖清单、
+#   编译失败增量重试、失败诊断打包、tar.zst 产物与 Release 发布
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "PonWrt 上游分支"
+        required: false
+        default: "master"
+        type: string
+      upstream_repo:
+        description: "PonWrt 上游仓库（owner/name）"
+        required: false
+        default: "pbs05/ponwrt"
+        type: string
+      config_glob:
+        description: "配置文件匹配模式（相对本仓库；每个文件独立编译）"
+        required: false
+        default: "configs/*.config"
+        type: string
+      tag:
+        description: "Release 标签（留空自动生成 ponwrt-<配置>-<时间>-<提交>）"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "标记为 prerelease"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "编译成功后发布 GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      packages_feed_ref:
+        description: "将 immortalwrt/packages 锁定到指定提交（留空不锁定；默认值保留 lang/rust，供 airoha-ponctl 编译）"
+        required: false
+        default: "54a8cd9fc5496dc330ee8c080c486e6cb498d229"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # ==========================================================================
+  # Job 1: 解析 configs/*.config，生成构建矩阵与 Release 标签
+  # ==========================================================================
+  prepare:
+    name: Resolve build matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      device_summary: ${{ steps.resolve.outputs.device_summary }}
+    steps:
+      - name: Checkout config repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Resolve configs and build matrix
+        id: resolve
+        env:
+          CONFIG_GLOB: ${{ inputs.config_glob }}
+          BRANCH: ${{ inputs.branch }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${BRANCH}" | awk 'NR==1{print $1}')
+          if [ -z "$UPSTREAM_SHA" ]; then
+            echo "::error::无法从 https://github.com/${UPSTREAM_REPO}.git 解析分支 ${BRANCH}"
+            exit 1
+          fi
+          export UPSTREAM_SHA
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          branch = os.environ["BRANCH"].strip()
+          repo = os.environ["UPSTREAM_REPO"].strip()
+          sha = os.environ["UPSTREAM_SHA"].strip()
+          requested_tag = os.environ.get("REQUESTED_TAG", "").strip()
+          pattern = os.environ["CONFIG_GLOB"].strip()
+          root = os.getcwd()
+
+          def fail(msg):
+              print("::error::" + msg)
+              sys.exit(1)
+
+          def fetch(url):
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "ponwrt-build-workflow"})
+                  with urllib.request.urlopen(req, timeout=25) as resp:
+                      return resp.status, resp.read().decode("utf-8", "ignore")
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+              except Exception:
+                  return None, None
+
+          paths = sorted(glob.glob(pattern, recursive=True))
+          if not paths:
+              fail(f"没有匹配到任何配置文件：{pattern}")
+
+          mk_cache = {}
+          entries = []
+          seen_ids = {}
+          for p in paths:
+              if os.path.isdir(p):
+                  fail(f"配置匹配模式命中了目录：{p}；config_glob 请只匹配 .config 文件")
+              raw = open(p, encoding="utf-8", errors="ignore").read()
+              text = raw.replace("\r\n", "\n").replace("\r", "\n")
+
+              if not re.search(r"^CONFIG_TARGET_airoha=y$", text, re.M):
+                  fail(f"{p}：缺少 CONFIG_TARGET_airoha=y（PonWrt 只面向 Airoha 平台）")
+
+              subs = sorted(set(re.findall(r"^CONFIG_TARGET_airoha_([A-Za-z0-9]+)=y$", text, re.M)))
+              if len(subs) != 1:
+                  fail(f"{p}：需要且只能选择一个子目标（如 CONFIG_TARGET_airoha_an7581=y），实际解析到：{subs or '无'}")
+              sub = subs[0]
+
+              multi = re.findall(r"^CONFIG_TARGET_DEVICE_airoha_" + re.escape(sub) + r"_DEVICE_(.+)=y$", text, re.M)
+              single = re.findall(r"^CONFIG_TARGET_airoha_" + re.escape(sub) + r"_DEVICE_(.+)=y$", text, re.M)
+              if multi and single:
+                  fail(f"{p}：同时使用了单机型选择（CONFIG_TARGET_airoha_{sub}_DEVICE_...）与多机型选择（CONFIG_TARGET_DEVICE_...），请只保留一种写法")
+              devs = sorted(set(d.strip() for d in (multi + single) if d.strip()))
+              if not devs:
+                  fail(f"{p}：未找到机型选择行（形如 CONFIG_TARGET_airoha_{sub}_DEVICE_<机型>=y）")
+
+              # 用上游 image/<subtarget>.mk 中的 TARGET_DEVICES 校验机型名，避免拼写错误拖到编译阶段
+              if sub not in mk_cache:
+                  mk_cache[sub] = fetch(f"https://raw.githubusercontent.com/{repo}/{branch}/target/linux/airoha/image/{sub}.mk")
+              status, mk = mk_cache[sub]
+              if status == 404:
+                  fail(f"{p}：上游 target/linux/airoha/image/{sub}.mk 不存在，子目标 {sub} 无效（可用子目标见上游 target/linux/airoha/Makefile 的 SUBTARGETS）")
+              elif mk is None:
+                  print(f"::warning::{p}：无法读取上游 image/{sub}.mk（网络异常或无此分支），跳过机型名校验", file=sys.stderr)
+              else:
+                  known = set()
+                  for line in re.findall(r"^TARGET_DEVICES \+= (.+)$", mk, re.M):
+                      known.update(line.split())
+                  unknown = [d for d in devs if d not in known]
+                  if unknown:
+                      fail(f"{p}：机型 {', '.join(unknown)} 不在上游 target/linux/airoha/image/{sub}.mk 的可选机型中。可用机型：" + ", ".join(sorted(known)))
+
+              rel = os.path.relpath(p, root).replace(os.sep, "/")
+              stem = rel[:-7] if rel.endswith(".config") else rel
+              if stem.startswith("configs/"):
+                  stem = stem[len("configs/"):]
+              cid = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-")
+              if not cid:
+                  fail(f"{p}：无法从文件名推导配置 ID")
+              if cid in seen_ids:
+                  fail(f"配置 ID 冲突：{p} 与 {seen_ids[cid]} 都推导为 '{cid}'，请重命名其中一个")
+              seen_ids[cid] = p
+
+              entries.append({
+                  "id": cid,
+                  "config": rel,
+                  "target": "airoha",
+                  "subtarget": sub,
+                  "devices": ",".join(devs),
+              })
+
+          ids = "-".join(e["id"] for e in entries)
+          if len(ids) > 60:
+              ids = ids[:60].rstrip("-")
+          now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d-%H%M%S")
+          release_tag = requested_tag or f"ponwrt-{ids}-{now}-{sha[:7]}"
+          device_summary = "; ".join(f"{e['id']}: {e['devices']}" for e in entries)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": entries}, separators=(",", ":")) + "\n")
+              f.write("release_tag=" + release_tag + "\n")
+              f.write("upstream_sha=" + sha + "\n")
+              f.write("device_summary=" + device_summary + "\n")
+
+          summary = [
+              "### PonWrt 构建矩阵",
+              "",
+              "| 配置 ID | 配置文件 | 子目标 | 机型 |",
+              "| --- | --- | --- | --- |",
+          ]
+          for e in entries:
+              summary.append(f"| `{e['id']}` | `{e['config']}` | {e['subtarget']} | {e['devices']} |")
+          summary += ["", f"- 上游：`{repo}` @ `{branch}` @ `{sha[:10]}`", f"- Release 标签：`{release_tag}`"]
+          sp = os.environ.get("GITHUB_STEP_SUMMARY")
+          if sp:
+              with open(sp, "a", encoding="utf-8") as f:
+                  f.write("\n".join(summary) + "\n")
+          print("\n".join(summary))
+          PY
+
+  # ==========================================================================
+  # Job 2: 按矩阵逐配置克隆上游、合并配置、编译并打包
+  # ==========================================================================
+  build:
+    name: Build ${{ matrix.id }} (${{ matrix.subtarget }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      BUILD_DIR: ${{ github.workspace }}/ponwrt
+      UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+      UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+      BRANCH: ${{ inputs.branch }}
+      PACKAGES_FEED_REF: ${{ inputs.packages_feed_ref }}
+      CONFIG_FILE: ${{ github.workspace }}/${{ matrix.config }}
+      SUBTARGET: ${{ matrix.subtarget }}
+      DEVICES: ${{ matrix.devices }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros,include_file_ctime,include_file_mtime
+      CCACHE_MAXSIZE: 2G
+
+    steps:
+      - name: Checkout config repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Free build space
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/graalvm /usr/local/.ghcup /usr/local/share/powershell \
+            /usr/local/share/perl /usr/local/lib/perl \
+            /usr/share/gradle* /usr/share/kotlin* /usr/share/az_* \
+            2>/dev/null || true
+          sudo apt-get -qq clean
+          df -h /
+
+      - name: Add swap (OOM guard)
+        run: |
+          if [ ! -f /mnt/swapfile ]; then
+            sudo fallocate -l 8G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192 status=none
+          fi
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null 2>&1 || true
+          sudo swapon /mnt/swapfile
+          free -m
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone PonWrt source
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR"
+          git init -q "$BUILD_DIR"
+          git -C "$BUILD_DIR" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          if ! git -C "$BUILD_DIR" fetch --depth=1 origin "$UPSTREAM_SHA"; then
+            echo "::warning::按提交 ${UPSTREAM_SHA} 抓取失败，回退为分支 ${BRANCH} 最新提交"
+            git -C "$BUILD_DIR" fetch --depth=1 origin "$BRANCH"
+          fi
+          git -C "$BUILD_DIR" checkout -q --detach FETCH_HEAD
+          echo "PonWrt 源码: $(git -C "$BUILD_DIR" rev-parse HEAD)"
+          git -C "$BUILD_DIR" log -1 --format='%cs %s'
+
+      - name: Pin packages feed and install feeds
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PACKAGES_FEED_REF" ]; then
+            sed -i -E "s#^src-git packages .*#src-git packages https://github.com/immortalwrt/packages.git^${PACKAGES_FEED_REF}#" feeds.conf.default
+            echo "packages feed 锁定到：$PACKAGES_FEED_REF"
+          else
+            echo "未锁定 packages feed（使用上游 feeds.conf.default 默认值）"
+          fi
+          grep -n '^src-git' feeds.conf.default
+
+          ./scripts/feeds update -a
+          if [ -n "$PACKAGES_FEED_REF" ]; then
+            if [ ! -f feeds/packages/lang/rust/rust-package.mk ]; then
+              echo "::error::feeds/packages/lang/rust/rust-package.mk 不存在：airoha-ponctl 依赖 rust-package.mk，请检查 packages_feed_ref 是否仍指向含 lang/rust 的提交"
+              exit 1
+            fi
+          elif [ ! -f feeds/packages/lang/rust/rust-package.mk ]; then
+            echo "::warning::feeds/packages 中缺少 lang/rust；若后续编译 airoha-ponctl 报错，请把 packages_feed_ref 设为 54a8cd9fc5496dc330ee8c080c486e6cb498d229 或更早提交"
+          fi
+          ./scripts/feeds install -a
+
+          echo "--- feed revisions used for this build ---"
+          for d in feeds/*/; do
+            if [ -d "$d/.git" ]; then
+              printf '%-22s %s\n' "$(basename "$d")" "$(git -C "$d" log -1 --format='%H %cs %s')"
+            fi
+          done | tee feeds-revisions.txt
+
+      - name: Load apk signing key (optional)
+        working-directory: ${{ env.BUILD_DIR }}
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+            echo "已加载 secrets.PONWRT_APK_PRIVATE_KEY，将用你自己的 EC 私钥签名 apk 软件包"
+          else
+            echo "::notice::未配置 secrets.PONWRT_APK_PRIVATE_KEY，后续将关闭 CONFIG_SIGN_EACH_PACKAGE（产出未签名 apk，不影响固件镜像）"
+          fi
+
+      - name: Restore dl cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.BUILD_DIR }}/dl
+          key: ponwrt-dl-v1-${{ inputs.branch }}-${{ hashFiles('configs/*.config') }}-${{ inputs.packages_feed_ref }}
+          restore-keys: |
+            ponwrt-dl-v1-${{ inputs.branch }}-
+
+      - name: Restore ccache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.BUILD_DIR }}/.ccache
+          key: ponwrt-ccache-v1-${{ inputs.branch }}-${{ matrix.subtarget }}-${{ matrix.id }}-${{ github.sha }}
+          restore-keys: |
+            ponwrt-ccache-v1-${{ inputs.branch }}-${{ matrix.subtarget }}-
+
+      - name: Configure firmware
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set -euo pipefail
+          # 换行符归一化，避免在 Windows 上编辑配置文件引入 CRLF 破坏 kconfig 解析
+          tr -d '\r' < "$CONFIG_FILE" > .config.user
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          # 上游 CONFIG_SIGN_EACH_PACKAGE 默认为 y，但要求 $BUILD_DIR/private-key.pem 存在；
+          # 未提供 secrets.PONWRT_APK_PRIVATE_KEY 时显式关闭逐包签名，避免打包阶段才失败。
+          if [ ! -f private-key.pem ]; then
+            echo '# CONFIG_SIGN_EACH_PACKAGE is not set' >> .config.ci
+          fi
+          # kconfig.pl 的 "+" 为右结合且后者覆盖前者：.config.ci > .config.user > 上游 release.config
+          ./scripts/kconfig.pl + + configs/release.config .config.user .config.ci > .config
+          make defconfig
+
+          echo "=== 生效的机型选择 ==="
+          grep -E '^CONFIG_TARGET_(DEVICE_airoha|airoha_.*_DEVICE_).*=y$' .config || true
+          echo "启用的软件包数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config || true)"
+
+          if ! grep -qxF "CONFIG_TARGET_airoha_${SUBTARGET}=y" .config; then
+            echo "::error::make defconfig 后未保留 CONFIG_TARGET_airoha_${SUBTARGET}=y，请检查配置文件的目标平台写法"
+            exit 1
+          fi
+          missing=0
+          for dev in $(echo "$DEVICES" | tr ',' ' '); do
+            if grep -qxF "CONFIG_TARGET_DEVICE_airoha_${SUBTARGET}_DEVICE_${dev}=y" .config \
+              || grep -qxF "CONFIG_TARGET_airoha_${SUBTARGET}_DEVICE_${dev}=y" .config; then
+              echo "机型已选中: $dev"
+            else
+              echo "::error::make defconfig 后机型 ${dev} 未被保留，请检查机型名是否与上游 target/linux/airoha/image/${SUBTARGET}.mk 一致"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+
+      - name: Download sources
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            if make download -j"$(nproc)"; then
+              exit 0
+            fi
+            if [ "$i" = "3" ]; then
+              echo "::error::make download 连续 3 次失败"
+              exit 1
+            fi
+            echo "::warning::make download 第 ${i} 次失败，10 秒后重试"
+            sleep 10
+          done
+
+      - name: Build firmware
+        working-directory: ${{ env.BUILD_DIR }}
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "cpus=$(nproc)"; free -m; df -h /
+          if make -j"$(nproc)" V=s 2>&1 | tee build.log; then
+            exit 0
+          fi
+          echo "::warning::首次编译失败，清理 tmp 后增量重试一次"
+          rm -rf tmp
+          make -j"$(nproc)" V=s 2>&1 | tee -a build.log
+
+      - name: Collect build diagnostics
+        if: failure()
+        working-directory: ${{ env.BUILD_DIR }}
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+          cp feeds-revisions.txt diagnostics/ 2>/dev/null || true
+          cp .config diagnostics/config.failed 2>/dev/null || true
+          if [ -f build.log ]; then
+            tail -n 4000 build.log > diagnostics/build-tail.log
+            grep -nE "Error [0-9]+|error:|fatal error|No space left|Killed|undefined reference|collect2|recipe for target" build.log | tail -n 300 > diagnostics/errors.txt || true
+          fi
+          {
+            echo "### Build ${{ matrix.id }} (${{ matrix.subtarget }}) failed"
+            echo ""
+            echo "#### System"
+            echo '```'
+            df -h / || true
+            free -m || true
+            echo '```'
+            echo "#### Errors"
+            echo '```'
+            tail -n 80 diagnostics/errors.txt 2>/dev/null || true
+            echo '```'
+            echo "#### Tail of build.log"
+            echo '```'
+            tail -n 120 diagnostics/build-tail.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs-${{ matrix.id }}-${{ matrix.subtarget }}
+          path: ${{ env.BUILD_DIR }}/diagnostics/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Verify firmware outputs
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="bin/targets/airoha/${SUBTARGET}"
+          if [ ! -d "$OUT_DIR" ]; then
+            echo "::error::未生成输出目录 $OUT_DIR"
+            exit 1
+          fi
+          find "$OUT_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
+          count=$(find "$OUT_DIR" -maxdepth 1 -type f \( -name '*.bin' -o -name '*.itb' \) | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "::error::$OUT_DIR 下没有任何 .bin / .itb 固件镜像"
+            exit 1
+          fi
+          echo "固件镜像文件数：$count"
+
+      - name: Pack firmware
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          tar --zstd -cf "$GITHUB_WORKSPACE/release/ponwrt-${{ matrix.id }}-${{ matrix.subtarget }}.tar.zst" \
+            -C bin/targets/airoha "${SUBTARGET}"
+          cp .config "$GITHUB_WORKSPACE/release/ponwrt-${{ matrix.id }}-${{ matrix.subtarget }}.config"
+          ls -lh "$GITHUB_WORKSPACE/release"
+
+      - name: Upload firmware artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ponwrt-${{ matrix.id }}-${{ matrix.subtarget }}
+          path: ${{ github.workspace }}/release/*
+          retention-days: 7
+          if-no-files-found: warn
+
+  # ==========================================================================
+  # Job 3: 汇总产物并发布 GitHub Release
+  # ==========================================================================
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    if: ${{ !cancelled() && inputs.publish_release && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: ponwrt-*
+          path: release
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: Create checksums
+        shell: bash
+        run: |
+          mkdir -p release
+          shopt -s nullglob
+          cd release
+          tars=(*.tar.zst)
+          if [ ${#tars[@]} -eq 0 ]; then
+            echo "没有固件压缩包，跳过生成校验和"
+            exit 0
+          fi
+          sha256sum "${tars[@]}" > sha256sums
+          cat sha256sums
+
+      - name: Check release files exist
+        id: check_files
+        run: |
+          count=$(find release -maxdepth 1 -type f -name '*.tar.zst' 2>/dev/null | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "::error::没有任何固件产物可发布，请检查 build 日志"
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            ls -lh release
+          fi
+
+      - name: Create GitHub release
+        if: steps.check_files.outputs.has_files == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DEVICE_SUMMARY: ${{ needs.prepare.outputs.device_summary }}
+          SOURCE_REPO: ${{ inputs.upstream_repo }}
+          SOURCE_BRANCH: ${{ inputs.branch }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          PACKAGES_REF: ${{ inputs.packages_feed_ref }}
+        run: |
+          set -euo pipefail
+          cat > release/NOTES.md <<EOF
+          ### PonWrt 自动编译固件（独立构建仓库）
+
+          - **机型**：${DEVICE_SUMMARY}
+          - **上游**：${SOURCE_REPO} @ ${SOURCE_BRANCH} @ ${SOURCE_SHA:0:10}
+          - **packages feed 锁定**：${PACKAGES_REF:-未锁定}
+          - **公共配置**：自动合并上游 configs/release.config（upnp、wireguard、cake、bbr、tproxy 等）
+
+          > ⚠️ **刷机提醒**
+          > - 刷写前先用 AN758x-Stock2UBI 备份原厂闪存并安装 UBI 布局，并单独备份原厂校准/身份数据。
+          > - 刷入后在 LuCI「网络 → PON → 配置 → PON board data」恢复原厂数据（Nokia 为 bosa、ri 分区）。
+          > - 压缩包解压后得到 bin/targets/airoha/<子目标>/ 目录内容，含 sysupgrade.itb、recovery.itb、sha256sums 与 packages。
+          > - 首次切换到本固件时，请确认已使用匹配的 AN758x U-Boot。
+          EOF
+
+          shopt -s nullglob
+          files=(release/*.tar.zst release/sha256sums release/*.config)
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG 已存在，覆盖上传资产并更新说明"
+            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --title "PonWrt $RELEASE_TAG" --notes-file release/NOTES.md --repo "$GITHUB_REPOSITORY"
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$RELEASE_TAG" --prerelease --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            args=(
+              "$RELEASE_TAG"
+              "${files[@]}"
+              --repo "$GITHUB_REPOSITORY"
+              --target "$GITHUB_SHA"
+              --title "PonWrt $RELEASE_TAG"
+              --notes-file release/NOTES.md
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi
